@@ -5,6 +5,7 @@ export function initializeMainContext(patchHistory: boolean) {
 	if (!(reframedInitializedSymbol in window)) {
 		Object.assign(window, { [reframedInitializedSymbol]: true });
 		monkeyPatchDOMInsertionMethods();
+		monkeyPatchDOMRemovalMethods();
 		monkeyPatchMiscNodeMethods();
 		monkeyPatchEventListenerMethods();
 	}
@@ -16,9 +17,17 @@ export function initializeMainContext(patchHistory: boolean) {
 }
 
 /**
- * Node, Element and CharacterData members that reframed patches on the main window's prototypes.
+ * Node, Element, CharacterData, Text and Range members that reframed patches on the main window's prototypes.
  */
-const patchedNodeMembers = ['appendChild', 'insertBefore', 'replaceChild', 'getRootNode', 'ownerDocument'] as const;
+const patchedNodeMembers = [
+	'appendChild',
+	'insertBefore',
+	'replaceChild',
+	'removeChild',
+	'getRootNode',
+	'ownerDocument',
+	'cloneNode',
+] as const;
 const patchedElementMembers = [
 	'insertAdjacentElement',
 	'append',
@@ -27,11 +36,15 @@ const patchedElementMembers = [
 	'replaceWith',
 	'before',
 	'after',
+	'remove',
 ] as const;
-const patchedCharacterDataMembers = ['replaceWith', 'before', 'after'] as const;
+const patchedCharacterDataMembers = ['replaceWith', 'before', 'after', 'remove'] as const;
+const patchedTextMembers = ['splitText'] as const;
+const patchedRangeMembers = ['createContextualFragment', 'extractContents', 'cloneContents'] as const;
 
 /**
- * Installs the main window's Node, Element and CharacterData patches on the prototypes of a fragment's iframe window too.
+ * Installs the main window's Node, Element, CharacterData, Text and Range patches on the prototypes of a fragment's
+ * iframe window too.
  *
  * Every node of a fragment lives in the main document, but its JS object isn't always created by the main window.
  * Chromium creates a node's JS object in the realm of the code that reaches the node first, for example in the iframe's
@@ -65,6 +78,20 @@ export function initializeMainContextPatchesInFrame(iframeWindow: Window & typeo
 			Object.getOwnPropertyDescriptor(CharacterData.prototype, member)!,
 		);
 	}
+	for (const member of patchedTextMembers) {
+		Object.defineProperty(
+			iframeWindow.Text.prototype,
+			member,
+			Object.getOwnPropertyDescriptor(Text.prototype, member)!,
+		);
+	}
+	for (const member of patchedRangeMembers) {
+		Object.defineProperty(
+			iframeWindow.Range.prototype,
+			member,
+			Object.getOwnPropertyDescriptor(Range.prototype, member)!,
+		);
+	}
 }
 
 const reframedInitializedSymbol = Symbol('reframed:initialized');
@@ -77,6 +104,8 @@ export const unpatchedNodeProto = {
 	getRootNode: Node.prototype.getRootNode,
 };
 
+const unpatchedOwnerDocument = Object.getOwnPropertyDescriptor(Node.prototype, 'ownerDocument')!.get!;
+
 const unpatchedElementProto = {
 	insertAdjacentElement: Element.prototype.insertAdjacentElement,
 };
@@ -84,25 +113,69 @@ const unpatchedElementProto = {
 /**
  * Returns the iframe document associated with a fragment if the `node` passed is part of the fragment.
  *
- * The `includeShadowRoot` flag is useful because when `node` is the fragment's shadowroot, there are times when we want to consider it to be part of the fragment and other times when when we want it to be considered outside of the fragment's dom.
- *
  * Because the fragment's shadowroot is a boundary between the virtualized and non-virtualized DOM, it is being interacted with by both the code running in the iframe and the code running in the main frame. This is why we need to be able to treat it correctly in both contexts.
  *
  * Good example of shadowroot being considered to be part of the fragment is when we are appending a new child to the shadowroot, and we need to get hold of the iframe document so that we execute any scripts being appended in the iframe.
  *
- * On the other hand if a code executing in the main frame is checking `ownerDocument` of the shadowroot, we don't want to expose the iframe document.
+ * On the other hand if a code executing in the main frame is checking `ownerDocument` of the shadowroot, we don't want to expose the iframe document, see `getFragmentDocument`.
  *
  * @param node
- * @param includeShadowRoot  If true, consider the shadow root node to be part of the fragment and return the iframe document, otherwise return undefined.
  * @returns
  */
-function getIframeDocumentIfWithinReframedDom(node: Node, includeShadowRoot = true) {
+function getIframeDocumentIfWithinReframedDom(node: Node) {
 	const root = unpatchedNodeProto.getRootNode.call(node) as ReframedShadowRoot;
-	// if the node is a shadowroot then return nothing.
-	if (root === node && !includeShadowRoot) {
+	return root?.[reframedMetadataSymbol]?.iframe.contentDocument ?? undefined;
+}
+
+/**
+ * The iframe document of the fragment that a node belongs to while the node is outside of the fragment's DOM, where
+ * nothing else connects the two: the fragment that created the node, or the one that the node was removed from. A
+ * range that a fragment created is remembered the same way, for the nodes that the range creates.
+ */
+const fragmentDocuments = new WeakMap<Node | Range, Document>();
+
+/**
+ * Remembers that the `target` belongs to the fragment with this iframe document, or with `undefined`, to none.
+ */
+export function setFragmentDocument<T extends Node | Range>(target: T, iframeDocument: Document | undefined): T {
+	if (iframeDocument) {
+		fragmentDocuments.set(target, iframeDocument);
+	} else {
+		fragmentDocuments.delete(target);
+	}
+	return target;
+}
+
+/**
+ * Returns the iframe document of the fragment that owns the `node`: the fragment whose DOM the node is in, or else the
+ * one that the detached tree the node is in belongs to. Returns undefined for the nodes of the main document, which
+ * include the fragment's shadow root, and for the nodes of other documents.
+ */
+function getFragmentDocument(node: Node): Document | undefined {
+	let root = unpatchedNodeProto.getRootNode.call(node) as ReframedShadowRoot;
+	if (root === node && root[reframedMetadataSymbol]) {
 		return undefined;
 	}
-	return root?.[reframedMetadataSymbol]?.iframe.contentDocument ?? undefined;
+	while (!root[reframedMetadataSymbol]) {
+		const nodeType = root.nodeType;
+		if (nodeType === Node.DOCUMENT_NODE) {
+			return undefined;
+		}
+		// A shadow root that the fragment attached to one of its elements isn't the fragment's root, and an attribute is its
+		// own root, so go on from the element that has it.
+		const element =
+			nodeType === Node.DOCUMENT_FRAGMENT_NODE
+				? root.host
+				: nodeType === Node.ATTRIBUTE_NODE
+					? (root as Node as Attr).ownerElement
+					: undefined;
+		if (!element) {
+			// a detached tree that another document adopted isn't the fragment's any more
+			return unpatchedOwnerDocument.call(root) === document ? fragmentDocuments.get(root) : undefined;
+		}
+		root = unpatchedNodeProto.getRootNode.call(element) as ReframedShadowRoot;
+	}
+	return root[reframedMetadataSymbol].iframe.contentDocument ?? undefined;
 }
 
 /**
@@ -195,19 +268,86 @@ function monkeyPatchDOMInsertionMethods() {
 	});
 }
 
+/**
+ * A node that is removed from its parent keeps the document it had there: the fragment's, if the parent was in a
+ * fragment's DOM or in a detached tree of a fragment, and its own one otherwise.
+ */
+function monkeyPatchDOMRemovalMethods() {
+	const removedChild = (_parent: Node, child: Node) => [child];
+	const removedSelf = (node: Node) => [node];
+	(
+		[
+			[Node.prototype, 'removeChild', removedChild],
+			[Node.prototype, 'replaceChild', (_parent: Node, _newChild: Node, oldChild: Node) => [oldChild]],
+			[Element.prototype, 'remove', removedSelf],
+			[Element.prototype, 'replaceWith', removedSelf],
+			[Element.prototype, 'replaceChildren', (parent: Node) => [...parent.childNodes]],
+			[CharacterData.prototype, 'remove', removedSelf],
+			[CharacterData.prototype, 'replaceWith', removedSelf],
+		] as [object, string, (thisNode: Node, ...args: any[]) => Node[]][]
+	).forEach(([proto, method, getRemovedNodes]) => {
+		const descriptor = Object.getOwnPropertyDescriptor(proto, method)!;
+		Object.defineProperty(proto, method, {
+			...descriptor,
+			value: function patchedRemoval(this: Node, ...args: any[]) {
+				const removedNodes = getRemovedNodes(this, ...args).map(
+					(node) => [node, node?.nodeType ? getFragmentDocument(node) : undefined] as const,
+				);
+				const returnVal = descriptor.value.apply(this, args);
+				removedNodes.forEach(([node, fragmentDocument]) => setFragmentDocument(node, fragmentDocument));
+				return returnVal;
+			},
+		});
+	});
+}
+
 function monkeyPatchMiscNodeMethods() {
 	// https://developer.mozilla.org/en-US/docs/Web/API/Node/ownerDocument
-	const _Node__ownerDocument = Object.getOwnPropertyDescriptor(Node.prototype, 'ownerDocument')!.get!;
 	Object.defineProperty(Node.prototype, 'ownerDocument', {
 		configurable: true,
 		enumerable: true,
 		get() {
-			const iframeDocument = getIframeDocumentIfWithinReframedDom(this, false);
-			if (iframeDocument) {
-				return iframeDocument;
-			}
-			return _Node__ownerDocument.call(this);
+			return getFragmentDocument(this) ?? unpatchedOwnerDocument.call(this);
 		},
+	});
+
+	// a node that the main document adopts isn't the fragment's any more
+	// https://developer.mozilla.org/en-US/docs/Web/API/Document/adoptNode
+	const _Document_adoptNode = Document.prototype.adoptNode;
+	Document.prototype.adoptNode = function adoptNode<T extends Node>(this: Document, node: T): T {
+		return setFragmentDocument(_Document_adoptNode.call(this, node) as T, undefined);
+	};
+
+	// The nodes that these methods create belong to the fragment of the node that they are created from.
+	// https://developer.mozilla.org/en-US/docs/Web/API/Node/cloneNode
+	// https://developer.mozilla.org/en-US/docs/Web/API/Text/splitText
+	(
+		[
+			[Node.prototype, 'cloneNode'],
+			[Text.prototype, 'splitText'],
+		] as const
+	).forEach(([proto, method]) => {
+		const unpatchedMethod = proto[method as keyof typeof proto] as (...args: any[]) => Node;
+		Object.defineProperty(proto, method, {
+			...Object.getOwnPropertyDescriptor(proto, method),
+			value: function patchedNodeCreation(this: Node, ...args: any[]) {
+				return setFragmentDocument(unpatchedMethod.apply(this, args), getFragmentDocument(this));
+			},
+		});
+	});
+
+	// A range creates its nodes in the document of the node that it starts in. A range that a fragment created starts in
+	// the main document until it's set.
+	patchedRangeMembers.forEach((method) => {
+		const unpatchedMethod = Range.prototype[method] as (...args: any[]) => DocumentFragment;
+		Object.defineProperty(Range.prototype, method, {
+			...Object.getOwnPropertyDescriptor(Range.prototype, method),
+			value: function patchedRangeNodeCreation(this: Range, ...args: any[]) {
+				const fragmentDocument =
+					this.startContainer === document ? fragmentDocuments.get(this) : getFragmentDocument(this.startContainer);
+				return setFragmentDocument(unpatchedMethod.apply(this, args), fragmentDocument);
+			},
+		});
 	});
 
 	// https://developer.mozilla.org/en-US/docs/Web/API/Node/getRootNode
