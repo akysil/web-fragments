@@ -1,4 +1,4 @@
-import { test, expect, Locator, Frame } from '@playwright/test';
+import { test, expect, Locator, Frame, Page } from '@playwright/test';
 const { beforeEach, step } = test;
 import { failOnBrowserErrors, getFragmentContext } from '../playwright.utils';
 
@@ -36,6 +36,14 @@ test("reframed: node.ownerDocument of a new node is the fragment's document", as
 	const results = await fragmentContext.evaluate(() => {
 		const div = document.createElement('div');
 		div.innerHTML = '<p>parsed into a new element</p>';
+		const range = document.createRange();
+		const contextualFragment = range.createContextualFragment('<p>parsed by a range</p>');
+		range.selectNodeContents(div);
+		const clonedContents = range.cloneContents();
+		const constructedRange = new Range();
+		constructedRange.selectNodeContents(div);
+		const attribute = document.createAttribute('title');
+		document.createElement('div').setAttributeNode(attribute);
 		return {
 			element: div.ownerDocument === document,
 			body: div.ownerDocument.body === document.body,
@@ -43,8 +51,15 @@ test("reframed: node.ownerDocument of a new node is the fragment's document", as
 			svgElement: document.createElementNS('http://www.w3.org/2000/svg', 'svg').ownerDocument === document,
 			customElement: document.createElement('x-new').ownerDocument === document,
 			text: document.createTextNode('text').ownerDocument === document,
+			splitText: document.createTextNode('split text').splitText(5).ownerDocument === document,
 			comment: document.createComment('comment').ownerDocument === document,
 			documentFragment: document.createDocumentFragment().ownerDocument === document,
+			attribute: document.createAttribute('title').ownerDocument === document,
+			attributeOfNewElement: attribute.ownerDocument === document,
+			attributeOfParsedElement: document.querySelector('input')!.attributes[0].ownerDocument === document,
+			rangeContextualFragment: contextualFragment.ownerDocument === document,
+			rangeClonedContents: clonedContents.ownerDocument === document,
+			rangeExtractedContents: constructedRange.extractContents().ownerDocument === document,
 		};
 	});
 	expect(results).toEqual({
@@ -54,8 +69,15 @@ test("reframed: node.ownerDocument of a new node is the fragment's document", as
 		svgElement: true,
 		customElement: true,
 		text: true,
+		splitText: true,
 		comment: true,
 		documentFragment: true,
+		attribute: true,
+		attributeOfNewElement: true,
+		attributeOfParsedElement: true,
+		rangeContextualFragment: true,
+		rangeClonedContents: true,
+		rangeExtractedContents: true,
 	});
 });
 
@@ -84,6 +106,41 @@ test("reframed: node.ownerDocument of a removed or moved node is the fragment's 
 			element.remove();
 			results[`${tagName} removed`] = element.ownerDocument === document;
 		}
+
+		// nodes that the fragment's document didn't create itself
+		const div = document.createElement('div');
+		div.innerHTML = '<p>parsed into a new element</p>';
+		const template = document.createElement('template');
+		template.innerHTML = '<p>from a template</p>';
+		const templateClone = document.importNode(template.content, true);
+		const removed: Record<string, Node> = {
+			'child parsed into a new element': div.removeChild(div.firstChild!),
+			'template clone': templateClone.firstChild!,
+			'new Text()': new Text('text'),
+			'new Image()': new Image(),
+		};
+		document.body.append(templateClone, removed['new Text()'], removed['new Image()']);
+		(removed['template clone'] as Element).remove();
+		(removed['new Text()'] as Text).remove();
+		document.body.removeChild(removed['new Image()']);
+
+		// nodes of the fragment's html, removed in each way that reframed knows of
+		const [first, second, third, fourth] = document.querySelectorAll('li');
+		first.remove();
+		second.replaceWith(document.createElement('li'));
+		third.parentNode!.replaceChild(document.createElement('li'), third);
+		fourth.parentElement!.replaceChildren();
+		Object.assign(removed, {
+			'parsed, remove()': first,
+			'parsed, replaceWith()': second,
+			'parsed, replaceChild()': third,
+			'parsed, replaceChildren()': fourth,
+			'parsed, descendant of a removed node': first.firstElementChild!,
+		});
+
+		for (const [name, node] of Object.entries(removed)) {
+			results[name] = node.ownerDocument === document;
+		}
 		return results;
 	});
 	expect(results).toEqual({
@@ -93,6 +150,15 @@ test("reframed: node.ownerDocument of a removed or moved node is the fragment's 
 		'x-moved inserted': true,
 		'x-moved moved': true,
 		'x-moved removed': true,
+		'child parsed into a new element': true,
+		'template clone': true,
+		'new Text()': true,
+		'new Image()': true,
+		'parsed, remove()': true,
+		'parsed, replaceWith()': true,
+		'parsed, replaceChild()': true,
+		'parsed, replaceChildren()': true,
+		'parsed, descendant of a removed node': true,
 	});
 });
 
@@ -124,7 +190,7 @@ test("reframed: node.ownerDocument of a node in a nested shadow root is the frag
 	});
 });
 
-test('reframed: node.ownerDocument of a node that moves to another fragment', async ({ page }) => {
+async function addOtherFragment(page: Page) {
 	await page.evaluate(() => {
 		const otherFragment = document.createElement('web-fragment');
 		otherFragment.setAttribute('fragment-id', 'reframed-node');
@@ -132,6 +198,10 @@ test('reframed: node.ownerDocument of a node that moves to another fragment', as
 		document.body.append(otherFragment);
 	});
 	await expect(fragment.nth(1).getByRole('heading')).toHaveText('reframed-node fragment');
+}
+
+test('reframed: node.ownerDocument of a node that moves to another fragment', async ({ page }) => {
+	await addOtherFragment(page);
 
 	const results = await page.evaluate(() => {
 		const [fragmentDocument, otherFragmentDocument] = [
@@ -141,6 +211,8 @@ test('reframed: node.ownerDocument of a node that moves to another fragment', as
 		const results: Record<string, boolean> = { new: element.ownerDocument === fragmentDocument };
 		otherFragmentDocument.body.append(element);
 		results['in the other fragment'] = element.ownerDocument === otherFragmentDocument;
+		element.remove();
+		results['removed from the other fragment'] = element.ownerDocument === otherFragmentDocument;
 		fragmentDocument.body.append(element);
 		results['back in its fragment'] = element.ownerDocument === fragmentDocument;
 		document.body.append(element);
@@ -151,8 +223,41 @@ test('reframed: node.ownerDocument of a node that moves to another fragment', as
 	expect(results).toEqual({
 		new: true,
 		'in the other fragment': true,
+		'removed from the other fragment': true,
 		'back in its fragment': true,
 		'in the app shell': true,
+	});
+});
+
+test("reframed: node.ownerDocument of a fragment's node that another document takes over", async ({ page }) => {
+	await addOtherFragment(page);
+
+	const results = await page.evaluate(() => {
+		const [fragmentDocument, otherFragmentDocument] = [
+			...document.querySelectorAll<HTMLIFrameElement>('iframe[name="wf:reframed-node"]'),
+		].map((iframe) => iframe.contentDocument!);
+		const inertDocument = document.implementation.createHTMLDocument();
+		const results: Record<string, boolean> = {};
+		for (const [name, takingDocument] of [
+			['app shell', document],
+			['inert document', inertDocument],
+		] as const) {
+			const adopted = takingDocument.adoptNode(fragmentDocument.createElement('div'));
+			results[`adopted by the ${name}`] = adopted.ownerDocument === takingDocument;
+			const removed = takingDocument.body.appendChild(fragmentDocument.createElement('div'));
+			removed.remove();
+			results[`removed from the ${name}`] = removed.ownerDocument === takingDocument;
+		}
+		const adopted = otherFragmentDocument.adoptNode(fragmentDocument.createElement('div'));
+		results['adopted by another fragment'] = adopted.ownerDocument === otherFragmentDocument;
+		return results;
+	});
+	expect(results).toEqual({
+		'adopted by the app shell': true,
+		'removed from the app shell': true,
+		'adopted by the inert document': true,
+		'removed from the inert document': true,
+		'adopted by another fragment': true,
 	});
 });
 
@@ -160,12 +265,24 @@ test("reframed: node.ownerDocument of the app shell's nodes is its document", as
 	const results = await page.evaluate(() => {
 		const div = document.createElement('div');
 		div.attachShadow({ mode: 'open' }).innerHTML = '<p>in a shadow root of the app shell</p>';
+		const heading = document.querySelector('h1')!;
+		const clone = heading.cloneNode(true);
+		heading.remove();
 		return {
 			element: div.ownerDocument === document,
-			clone: document.querySelector('h1')!.cloneNode(true).ownerDocument === document,
+			clone: clone.ownerDocument === document,
 			text: document.createTextNode('text').ownerDocument === document,
 			nestedShadowRoot: div.shadowRoot!.firstChild!.ownerDocument === document,
+			removed: heading.ownerDocument === document,
+			attribute: document.createAttribute('title').ownerDocument === document,
 		};
 	});
-	expect(results).toEqual({ element: true, clone: true, text: true, nestedShadowRoot: true });
+	expect(results).toEqual({
+		element: true,
+		clone: true,
+		text: true,
+		nestedShadowRoot: true,
+		removed: true,
+		attribute: true,
+	});
 });

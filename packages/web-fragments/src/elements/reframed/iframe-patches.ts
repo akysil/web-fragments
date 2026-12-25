@@ -486,6 +486,7 @@ export function initializeIFrameContext(
 	// document.createElement & friends patches
 	const domCreateProperties: (keyof Pick<
 		Document,
+		| 'createAttribute'
 		| 'createAttributeNS'
 		| 'createCDATASection'
 		| 'createComment'
@@ -497,6 +498,7 @@ export function initializeIFrameContext(
 		| 'createRange'
 		| 'createTextNode'
 	>)[] = [
+		'createAttribute',
 		'createAttributeNS',
 		'createCDATASection',
 		'createComment',
@@ -512,9 +514,10 @@ export function initializeIFrameContext(
 		Object.defineProperty(iframeDocument, createProperty, {
 			value: function reframedCreateFn() {
 				// @ts-expect-error WTD?!?
-				const created = mainDocument[createProperty].apply(mainDocument, arguments);
-				// createNSResolver() returns the node it was given, and the others that aren't nodes have no ownerDocument
-				return created instanceof Node && createProperty !== 'createNSResolver'
+				const created: object = mainDocument[createProperty].apply(mainDocument, arguments);
+				// createNSResolver() returns the node it was given. Of the others, a node has an ownerDocument, and a
+				// range creates nodes that have one.
+				return (created instanceof Node || created instanceof Range) && createProperty !== 'createNSResolver'
 					? setFragmentDocument(created, iframeDocument)
 					: created;
 			},

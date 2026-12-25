@@ -14,6 +14,12 @@ div.ownerDocument.body === document.body; // now true, was the app shell's body
 
 div.attachShadow({ mode: 'open' }).innerHTML = '<p>hello</p>';
 div.shadowRoot.firstChild.ownerDocument === document; // now true, was false
+
+document.body.append(div);
+div.remove();
+div.ownerDocument === document; // now true, was false
 ```
 
-This covers the nodes that the fragment's `document` creates (`createElement()`, `createTextNode()`, `createDocumentFragment()` and the like), their descendants and clones made with `cloneNode()`. A node that moves into another fragment, or into the app shell, gets that document while it's there.
+This covers the nodes that the fragment's `document` creates (`createElement()`, `createTextNode()`, `createDocumentFragment()`, `createAttribute()` and the like), their descendants, clones made with `cloneNode()`, the nodes that `splitText()` and a range's `createContextualFragment()`, `extractContents()` and `cloneContents()` create, the attributes of the fragment's elements, and any node that is removed from the fragment with `remove()`, `removeChild()`, `replaceChild()`, `replaceWith()` or `replaceChildren()`. A node that moves into another fragment, or that another document takes over, gets that document.
+
+A node that leaves the fragment in another way, for example when its parent is cleared with `innerHTML` or `textContent`, still gets the app shell's document, unless the fragment's `document` created it.
