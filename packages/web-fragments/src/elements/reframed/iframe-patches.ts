@@ -1,4 +1,4 @@
-import { initializeMainContextPatchesInFrame, registerFragmentRealm } from './main-patches';
+import { initializeMainContextPatchesInFrame, registerFragmentRealm, setFragmentDocument } from './main-patches';
 import { ReframedShadowRoot, reframedMetadataSymbol } from './reframed';
 import { execToInertScriptMap } from './script-execution';
 import { assert } from './utils/assert';
@@ -512,7 +512,11 @@ export function initializeIFrameContext(
 		Object.defineProperty(iframeDocument, createProperty, {
 			value: function reframedCreateFn() {
 				// @ts-expect-error WTD?!?
-				return mainDocument[createProperty].apply(mainDocument, arguments);
+				const created = mainDocument[createProperty].apply(mainDocument, arguments);
+				// createNSResolver() returns the node it was given, and the others that aren't nodes have no ownerDocument
+				return created instanceof Node && createProperty !== 'createNSResolver'
+					? setFragmentDocument(created, iframeDocument)
+					: created;
 			},
 		});
 	}
@@ -567,19 +571,25 @@ export function initializeIFrameContext(
 	Object.defineProperties(iframeDocument, {
 		createElement: {
 			value: function createElement(...[tagName]: Parameters<Document['createElement']>) {
-				return Document.prototype.createElement.apply(
-					// create the element within iframeDocument if it contains a dash as it could be a custom element defined only in the iframe context
-					tagName.includes('-') ? iframeDocument : mainDocument,
-					arguments as any,
+				return setFragmentDocument(
+					Document.prototype.createElement.apply(
+						// create the element within iframeDocument if it contains a dash as it could be a custom element defined only in the iframe context
+						tagName.includes('-') ? iframeDocument : mainDocument,
+						arguments as any,
+					),
+					iframeDocument,
 				);
 			},
 		},
 		createElementNS: {
 			value: function createElementNS(...[namespaceURI, tagName]: Parameters<Document['createElementNS']>) {
-				return Document.prototype.createElementNS.apply(
-					// create the element within iframeDocument if it contains a dash as it could be a custom element defined only in the iframe context
-					namespaceURI === 'http://www.w3.org/1999/xhtml' && tagName.includes('-') ? iframeDocument : mainDocument,
-					arguments as any,
+				return setFragmentDocument(
+					Document.prototype.createElementNS.apply(
+						// create the element within iframeDocument if it contains a dash as it could be a custom element defined only in the iframe context
+						namespaceURI === 'http://www.w3.org/1999/xhtml' && tagName.includes('-') ? iframeDocument : mainDocument,
+						arguments as any,
+					),
+					iframeDocument,
 				);
 			},
 		},

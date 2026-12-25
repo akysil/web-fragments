@@ -18,7 +18,14 @@ export function initializeMainContext(patchHistory: boolean) {
 /**
  * Node, Element and CharacterData members that reframed patches on the main window's prototypes.
  */
-const patchedNodeMembers = ['appendChild', 'insertBefore', 'replaceChild', 'getRootNode', 'ownerDocument'] as const;
+const patchedNodeMembers = [
+	'appendChild',
+	'insertBefore',
+	'replaceChild',
+	'getRootNode',
+	'ownerDocument',
+	'cloneNode',
+] as const;
 const patchedElementMembers = [
 	'insertAdjacentElement',
 	'append',
@@ -84,25 +91,49 @@ const unpatchedElementProto = {
 /**
  * Returns the iframe document associated with a fragment if the `node` passed is part of the fragment.
  *
- * The `includeShadowRoot` flag is useful because when `node` is the fragment's shadowroot, there are times when we want to consider it to be part of the fragment and other times when when we want it to be considered outside of the fragment's dom.
- *
  * Because the fragment's shadowroot is a boundary between the virtualized and non-virtualized DOM, it is being interacted with by both the code running in the iframe and the code running in the main frame. This is why we need to be able to treat it correctly in both contexts.
  *
  * Good example of shadowroot being considered to be part of the fragment is when we are appending a new child to the shadowroot, and we need to get hold of the iframe document so that we execute any scripts being appended in the iframe.
  *
- * On the other hand if a code executing in the main frame is checking `ownerDocument` of the shadowroot, we don't want to expose the iframe document.
+ * On the other hand if a code executing in the main frame is checking `ownerDocument` of the shadowroot, we don't want to expose the iframe document, see `getFragmentDocument`.
  *
  * @param node
- * @param includeShadowRoot  If true, consider the shadow root node to be part of the fragment and return the iframe document, otherwise return undefined.
  * @returns
  */
-function getIframeDocumentIfWithinReframedDom(node: Node, includeShadowRoot = true) {
+function getIframeDocumentIfWithinReframedDom(node: Node) {
 	const root = unpatchedNodeProto.getRootNode.call(node) as ReframedShadowRoot;
-	// if the node is a shadowroot then return nothing.
-	if (root === node && !includeShadowRoot) {
+	return root?.[reframedMetadataSymbol]?.iframe.contentDocument ?? undefined;
+}
+
+/**
+ * The iframe document of the fragment that created or cloned a node. It tells which fragment a node belongs to while
+ * the node is outside of the fragment's DOM, where nothing else connects the two.
+ */
+const fragmentDocuments = new WeakMap<Node, Document>();
+
+/**
+ * Remembers that the fragment with this iframe document created the `node`.
+ */
+export function setFragmentDocument<T extends Node>(node: T, iframeDocument: Document): T {
+	fragmentDocuments.set(node, iframeDocument);
+	return node;
+}
+
+/**
+ * Returns the iframe document of the fragment that owns the `node`: the fragment whose DOM the node is in, or else the
+ * one that created the detached tree the node is in. Returns undefined for the nodes of the main document, which
+ * include the fragment's shadow root.
+ */
+function getFragmentDocument(node: Node) {
+	let root = unpatchedNodeProto.getRootNode.call(node) as ReframedShadowRoot;
+	if (root === node && root[reframedMetadataSymbol]) {
 		return undefined;
 	}
-	return root?.[reframedMetadataSymbol]?.iframe.contentDocument ?? undefined;
+	// a shadow root that the fragment attached to one of its elements isn't the fragment's root, so go on from its host
+	while (!root[reframedMetadataSymbol] && root.nodeType === Node.DOCUMENT_FRAGMENT_NODE && root.host) {
+		root = unpatchedNodeProto.getRootNode.call(root.host) as ReframedShadowRoot;
+	}
+	return root[reframedMetadataSymbol]?.iframe.contentDocument ?? fragmentDocuments.get(root);
 }
 
 /**
@@ -202,13 +233,17 @@ function monkeyPatchMiscNodeMethods() {
 		configurable: true,
 		enumerable: true,
 		get() {
-			const iframeDocument = getIframeDocumentIfWithinReframedDom(this, false);
-			if (iframeDocument) {
-				return iframeDocument;
-			}
-			return _Node__ownerDocument.call(this);
+			return getFragmentDocument(this) ?? _Node__ownerDocument.call(this);
 		},
 	});
+
+	// https://developer.mozilla.org/en-US/docs/Web/API/Node/cloneNode
+	const _Node_cloneNode = Node.prototype.cloneNode;
+	Node.prototype.cloneNode = function cloneNode(this: Node) {
+		const clone = _Node_cloneNode.apply(this, arguments as unknown as Parameters<Node['cloneNode']>);
+		const fragmentDocument = getFragmentDocument(this);
+		return fragmentDocument ? setFragmentDocument(clone, fragmentDocument) : clone;
+	};
 
 	// https://developer.mozilla.org/en-US/docs/Web/API/Node/getRootNode
 	const _Node_getRootNode = Node.prototype.getRootNode;
