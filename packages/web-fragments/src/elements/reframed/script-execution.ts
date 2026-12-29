@@ -653,6 +653,41 @@ export const alreadyExecutedScriptsAndLinks = new WeakSet<HTMLScriptElement | HT
 const emptyInlineScripts = new WeakSet<HTMLScriptElement>();
 
 /**
+ * The setters and methods that give a script its text or its `src` without going through the insertion methods.
+ */
+const scriptContentMembers = ['text', 'textContent', 'innerText', 'innerHTML', 'src', 'setAttribute'] as const;
+
+/**
+ * Makes an inline script that was inserted without any content run once it gets its text or its `src` through a setter
+ * or `setAttribute()`, as browsers do.
+ *
+ * The browser can't run such a script itself, because it's marked as already started (see `prepareScript()`). So until
+ * the script runs, it has these members as properties of its own, which trigger the copy that runs in the reframed
+ * context. They are defined on the script and not on a prototype, so that no other node is affected.
+ */
+function runOnceFilled(inertScript: HTMLScriptElement, iframeDocument: Document) {
+	for (const member of scriptContentMembers) {
+		let proto: object = Object.getPrototypeOf(inertScript);
+		while (!Object.hasOwn(proto, member)) {
+			proto = Object.getPrototypeOf(proto);
+		}
+		const descriptor = Object.getOwnPropertyDescriptor(proto, member)!;
+		const key = descriptor.set ? 'set' : 'value';
+		const native: Function = descriptor[key];
+
+		Object.defineProperty(inertScript, member, {
+			...descriptor,
+			[key]: function (this: unknown, ...args: unknown[]) {
+				// a script that isn't in the fragment's DOM runs when it's inserted again
+				return inertScript.getRootNode() === iframeDocument
+					? insertIntoEmptyInlineScript(inertScript, () => native.apply(this, args), iframeDocument)
+					: native.apply(this, args);
+			},
+		});
+	}
+}
+
+/**
  * Inserts content into an inline script that was inserted without any content, and executes it in the reframed context.
  *
  * Browsers run such a script once content is inserted into it. The script is marked as already started, so it doesn't
@@ -664,24 +699,8 @@ function insertIntoEmptyInlineScript(
 	iframeDocument: Document,
 ) {
 	const returnVal = doInsertTheNode();
-	const execCopy = execCopies.get(inertScript);
 
-	if (execCopy && !isEmptyInlineScript(inertScript)) {
-		emptyInlineScripts.delete(inertScript);
-
-		// the script could have changed since it was copied
-		for (const { name } of [...execCopy.attributes]) {
-			if (!inertScript.hasAttribute(name)) execCopy.removeAttribute(name);
-		}
-		for (const { name, value } of inertScript.attributes) {
-			if (name !== 'nonce') execCopy.setAttribute(name, value);
-		}
-		// Browsers hide the nonce attribute of connected elements, so read the property.
-		if (inertScript.nonce) execCopy.nonce = inertScript.nonce;
-		for (const child of inertScript.childNodes) {
-			nativeAppendChild.call(execCopy, iframeDocument.importNode(child, true));
-		}
-
+	if (execCopies.has(inertScript) && !isEmptyInlineScript(inertScript)) {
 		executeInertScript(inertScript, iframeDocument);
 	}
 	return returnVal;
@@ -712,7 +731,14 @@ export function executeInertScript(
 	// for example when its text arrives in a later chunk of a streamed fragment response.
 	if (isEmptyInlineScript(inertScript)) {
 		emptyInlineScripts.add(inertScript);
+		runOnceFilled(inertScript, iframeDocument);
 		return;
+	}
+
+	if (emptyInlineScripts.delete(inertScript)) {
+		for (const member of scriptContentMembers) {
+			Reflect.deleteProperty(inertScript, member);
+		}
 	}
 
 	const parsingState = parserInsertedScripts.has(inertScript) ? documentsBeingParsed.get(iframeDocument) : undefined;
@@ -776,6 +802,22 @@ function createExecScript(inertScript: HTMLScriptElement): HTMLScriptElement {
 	const execScript = execCopies.get(inertScript);
 	assert(execScript !== undefined, 'The script has not been prepared, or has already run!');
 	execCopies.delete(inertScript);
+
+	// a script that was copied without any content got its content and maybe other attributes since then
+	if (isEmptyInlineScript(execScript)) {
+		for (const { name } of [...execScript.attributes]) {
+			if (!inertScript.hasAttribute(name)) execScript.removeAttribute(name);
+		}
+		for (const { name, value } of inertScript.attributes) {
+			if (name !== 'nonce') execScript.setAttribute(name, value);
+		}
+		// Browsers hide the nonce attribute of connected elements, so read the property.
+		if (inertScript.nonce) execScript.nonce = inertScript.nonce;
+		for (const child of inertScript.childNodes) {
+			nativeAppendChild.call(execScript, execScript.ownerDocument.importNode(child, true));
+		}
+	}
+
 	connectExecScript(inertScript, execScript);
 	return execScript;
 }
